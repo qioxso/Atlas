@@ -7,6 +7,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <format>
+#include <filesystem>
 
 namespace atlas {
 namespace {
@@ -69,7 +70,6 @@ Graphics::Graphics(HWND hwnd) {
     buf.ByteWidth = sizeof(Tone);
     buf.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     check(device->CreateBuffer(&buf, nullptr, &tone));
-    upload({}, {0});
 }
 void Graphics::resize(int width, int height) {
     if (w == width && h == height) return;
@@ -96,7 +96,9 @@ void Graphics::resize(int width, int height) {
     check(draw->CreateBitmapFromDxgiSurface(surface.Get(), &props, &bitmap));
     draw->SetTarget(bitmap.Get());
 }
-void Graphics::upload(View source, const std::vector<uint32_t>& pixels) {
+void Graphics::upload(Job& job) {
+    const auto& source = job.view;
+    const auto& pixels = job.pixels(scratch);
     if (pixels.size() != size_t(source.width) * source.height)
         throw std::runtime_error("Invalid density buffer");
     if (!density || src.width != source.width || src.height != source.height) {
@@ -105,9 +107,11 @@ void Graphics::upload(View source, const std::vector<uint32_t>& pixels) {
         check(device->CreateShaderResourceView(density.Get(), nullptr, srv.ReleaseAndGetAddressOf()));
     }
     src = source;
+    // The texture, its camera and exposure normalization must change together.
+    expectedRoots = double(job.data->params.total()) * job.data->params.degree;
     context->UpdateSubresource(density.Get(), 0, nullptr, pixels.data(), src.width * 4, 0);
 }
-void Graphics::begin(View v, int left, int top, float dpiScale, Appearance look, double expectedRoots) {
+void Graphics::begin(View v, int left, int top, float dpiScale, Appearance look) {
     float clear[] = {0.03f, 0.04f, 0.08f, 1};
     context->ClearRenderTargetView(rtv.Get(), clear);
     context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
@@ -131,7 +135,7 @@ void Graphics::begin(View v, int left, int top, float dpiScale, Appearance look,
     context->PSSetShader(pixel.Get(), nullptr, 0);
     context->PSSetShaderResources(0, 1, srv.GetAddressOf());
     context->PSSetConstantBuffers(0, 1, tone.GetAddressOf());
-    context->Draw(3, 0);
+    if (srv) context->Draw(3, 0);
     ID3D11ShaderResourceView* empty = nullptr;
     context->PSSetShaderResources(0, 1, &empty);
     context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -142,7 +146,29 @@ void Graphics::end() {
     check(draw->EndDraw());
     if (swap) check(swap->Present(1, 0));
 }
-void Graphics::savePng(const std::wstring& filename) {
+bool Graphics::savePng(const std::wstring& filename, std::stop_token stop) {
+    if (stop.stop_requested()) return false;
+    // The encoder releases its stream before the same-directory rename. A failed
+    // encode, cancelled export or locked destination must not truncate the original.
+    auto targetPath = std::filesystem::absolute(filename);
+    wchar_t temporary[MAX_PATH];
+    if (!GetTempFileNameW(targetPath.parent_path().c_str(), L"rta", 0, temporary))
+        throw std::system_error(GetLastError(), std::system_category());
+    try {
+        encodePng(temporary);
+        if (stop.stop_requested()) {
+            DeleteFileW(temporary);
+            return false;
+        }
+        if (!MoveFileExW(temporary, targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            throw std::system_error(GetLastError(), std::system_category());
+        return true;
+    } catch (...) {
+        DeleteFileW(temporary);
+        throw;
+    }
+}
+void Graphics::encodePng(const wchar_t* filename) {
     auto desc = texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -153,7 +179,7 @@ void Graphics::savePng(const std::wstring& filename) {
     check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
     ComPtr<IWICStream> stream;
     check(factory->CreateStream(&stream));
-    check(stream->InitializeFromFilename(filename.c_str(), GENERIC_WRITE));
+    check(stream->InitializeFromFilename(filename, GENERIC_WRITE));
     ComPtr<IWICBitmapEncoder> encoder;
     check(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder));
     check(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache));
@@ -192,12 +218,16 @@ void Graphics::circle(Point p, float r, Color color, float width, float alpha) {
         draw->FillEllipse({p, r, r}, ink(color, alpha));
 }
 void Graphics::gradient(Rect r, const Palette& palette) {
-    D2D1_GRADIENT_STOP stops[8];
-    for (int i = 0; i < 8; ++i) stops[i] = {i / 7.f, D2D1::ColorF(palette.colors[i])};
-    ComPtr<ID2D1GradientStopCollection> colors;
-    check(draw->CreateGradientStopCollection(stops, 8, &colors));
-    ComPtr<ID2D1LinearGradientBrush> fill;
-    check(draw->CreateLinearGradientBrush({{r.left, r.top}, {r.right, r.top}}, colors.Get(), &fill));
+    auto& fill = gradients[&palette];
+    if (!fill) {
+        D2D1_GRADIENT_STOP stops[8];
+        for (int i = 0; i < 8; ++i) stops[i] = {i / 7.f, D2D1::ColorF(palette.colors[i])};
+        ComPtr<ID2D1GradientStopCollection> colors;
+        check(draw->CreateGradientStopCollection(stops, 8, &colors));
+        check(draw->CreateLinearGradientBrush({{r.left, r.top}, {r.right, r.top}}, colors.Get(), &fill));
+    }
+    fill->SetStartPoint({r.left, r.top});
+    fill->SetEndPoint({r.right, r.top});
     draw->FillRoundedRectangle({r, 3, 3}, fill.Get());
 }
 void Graphics::text(Rect r, const std::wstring& str, float size, Color color, Align align, bool bold,

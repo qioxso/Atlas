@@ -27,9 +27,12 @@ float4 densityPS(float4 pos : SV_Position) : SV_Target {
     float t = saturate(log2(1.0 + density*exposure)/7.2);
     // Keep isolated roots visible at low degree or large magnification. The
     // halo acts on the logarithmic signal, not on the original histogram.
-    float halo = saturate(near)*0.20 + saturate(around(p,2)+diagonals(p,2))*0.055;
-    t = max(t, spread*halo*sqrt(exposure));
-    t = max(t, saturate(hits)*spread*0.47*sqrt(exposure));
+    // Uniform per draw: dense views avoid the eight extra texture reads.
+    [branch] if (spread > 0) {
+        float halo = saturate(near)*0.20 + saturate(around(p,2)+diagonals(p,2))*0.055;
+        t = max(t, spread*halo*sqrt(exposure));
+        t = max(t, saturate(hits)*spread*0.47*sqrt(exposure));
+    }
     float u = pow(saturate(t),invGamma)*7;
     int k = min(6, (int)u);
     return float4(lerp(colors[k].rgb, colors[k+1].rgb, u-k), 1);

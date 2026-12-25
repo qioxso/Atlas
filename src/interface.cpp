@@ -250,7 +250,7 @@ void Interface::resize(int w, int h, float scale) {
 void Interface::render(Graphics& g) {
     controls.clear();
     g.resize(width, height);
-    g.begin(view, 0, top, dpi, look, double(params.total()) * params.degree);
+    g.begin(view, 0, top, dpi, look);
     overlay(g, view, look, dpi, top / dpi);
     hud(g);
     bar(g);
@@ -269,12 +269,16 @@ void Interface::bar(Graphics& g) {
     g.text(row(home.left + 39, home.right, y, 26), L"重置视图", 14, Text);
     g.box(save, control(Id::Export, save) ? 0x886aff : Primary, 7);
     float x = save.left + 23;
-    g.line({x, y - 8}, {x, y + 2}, Text, 1.6f);
-    g.line({x - 5, y - 2}, {x + 0.5f, y + 3}, Text, 1.6f);
-    g.line({x - 0.5f, y + 3}, {x + 5, y - 2}, Text, 1.6f);
-    g.line({x - 7, y + 7}, {x + 7, y + 7}, Text, 1.6f);
-    g.text(row(save.left + 40, save.right, y, 26), exporting ? L"导出中…" : L"导出 PNG", 14, 0xffffff, Left,
-           true);
+    if (exporting) {
+        g.box({x - 5, y - 5, x + 5, y + 5}, Text, 1.5f);
+    } else {
+        g.line({x, y - 8}, {x, y + 2}, Text, 1.6f);
+        g.line({x - 5, y - 2}, {x + 0.5f, y + 3}, Text, 1.6f);
+        g.line({x - 0.5f, y + 3}, {x + 5, y - 2}, Text, 1.6f);
+        g.line({x - 7, y + 7}, {x + 7, y + 7}, Text, 1.6f);
+    }
+    g.text(row(save.left + 40, save.right, y, 26), exporting ? L"取消导出" : L"导出 PNG", 14, 0xffffff,
+           Left, true);
 }
 void Interface::hud(Graphics& g) {
     float w = view.width / dpi, y = top / dpi, bottom = (view.height + top) / dpi;
@@ -283,6 +287,7 @@ void Interface::hud(Graphics& g) {
     bool complete = progress.done == params.total();
     auto status =
         params.sampled() ? (complete ? L"采样完成" : L"采样中") : (complete ? L"枚举完成" : L"枚举中");
+    if (!progress.done) status = L"更新中";
     Color state = complete ? 0x51e4b0 : Accent;
     if (progress.error || progress.failed) {
         state = 0xff9e76;
@@ -398,9 +403,11 @@ void Interface::panel(Graphics& g) {
         bool over = enabled && control(id, rect, true);
         g.box(rect, Field, 6);
         g.stroke(rect, over || editing == id ? Accent : Edge, 6);
-        if (editing != id)
-            g.text(rect, numeric(id), numeric(id).size() > 8 ? 12.f : 15.f, enabled ? Text : Muted, Center,
-                   false, true);
+        if (editing != id) {
+            auto value = numeric(id);
+            g.text(rect, value, value.size() > 8 ? 12.f : 15.f, enabled ? Text : Muted, Center, false,
+                   true);
+        }
     };
     heading(g, 0, l + 9, at(.73f), L"多项式参数");
     option(Id::Littlewood, row(l, m - 5, at(1.73f), buttonH), L"Littlewood",

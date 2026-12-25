@@ -17,6 +17,7 @@ using namespace std::chrono_literals;
 namespace {
 constexpr wchar_t ClassName[] = L"RootAtlasWindow";
 constexpr UINT CloseEdit = WM_APP + 1, Saved = WM_APP + 2;
+enum class ExportResult : WPARAM { Failed, Success, Cancelled };
 struct ComScope {
     ComScope() { check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)); }
     ~ComScope() { CoUninitialize(); }
@@ -27,8 +28,9 @@ void report(HWND hwnd, const std::exception& e) {
 
 // Re-bin, shade and encode on a separate thread. The snapshot owns the data
 // and camera, so subsequent interaction cannot mix two views in the file.
-void exportPng(std::stop_token stop, std::shared_ptr<Dataset> data, View v, Appearance look, float dpi,
+bool exportPng(std::stop_token stop, std::shared_ptr<Dataset> data, View v, Appearance look, float dpi,
                const std::wstring& path) {
+    if (stop.stop_requested()) return false;
     int factor = 2;
     if (v.width > 8192 || v.height > 8192 || double(v.width) * v.height * 4 > 32e6) factor = 1;
     v.width *= factor;
@@ -37,19 +39,17 @@ void exportPng(std::stop_token stop, std::shared_ptr<Dataset> data, View v, Appe
     Engine pool(std::clamp(std::thread::hardware_concurrency() / 2, 1u, 12u));
     auto job = pool.start(data, v);
     while (!job->finished()) {
-        if (stop.stop_requested()) return;
+        if (stop.stop_requested()) return false;
         if (job->error) throw std::runtime_error("Export: not enough memory for histogram");
         std::this_thread::sleep_for(10ms);
     }
     Graphics gfx;
     gfx.resize(v.width, v.height);
-    std::vector<uint32_t> pixels;
-    job->snapshot(pixels);
-    gfx.upload(v, pixels);
-    gfx.begin(v, 0, 0, dpi, look, double(data->params.total()) * data->params.degree);
+    gfx.upload(*job);
+    gfx.begin(v, 0, 0, dpi, look);
     overlay(gfx, v, look, dpi, 0);
     gfx.end();
-    gfx.savePng(path);
+    return gfx.savePng(path, stop);
 }
 
 class App {
@@ -75,7 +75,6 @@ class App {
   private:
     Engine engine;
     std::jthread exporter;
-    std::vector<uint32_t> frame;
     Hit held;
     Point last;
     HWND edit{};
@@ -91,15 +90,15 @@ class App {
     ~App() { DeleteObject(dark); }
 };
 void App::start(bool changed, bool delay) {
+    if (job && !job->error && job->view == ui.view && data->params == ui.params) return;
     engine.cancel();
     job.reset();
-    if (changed) {
-        data = std::make_shared<Dataset>(ui.params);
-        ui.progress = {};
-        gfx->upload({}, {0});
-    }
-    due = GetTickCount64() + (delay ? (changed ? 35 : 55) : 0);
-    lastUpload = 0;
+    if (changed) data = std::make_shared<Dataset>(ui.params);
+    // Keep the previous GPU image during a drag instead of replacing it with a
+    // black 1x1 texture. This also lets us reuse the full-size GPU allocation.
+    ui.progress = {};
+    lastUpload = GetTickCount64();
+    due = lastUpload + (delay ? (changed ? 35 : 55) : 0);
     SetTimer(hwnd, 1, 16, nullptr);
     invalidate();
 }
@@ -117,9 +116,8 @@ void App::poll() {
         return;
     }
     bool complete = done == ui.params.total();
-    if (!done || (!complete && now - lastUpload < 65)) return;
-    job->snapshot(frame);
-    gfx->upload(job->view, frame);
+    if (!done || done == ui.progress.done || (!complete && now - lastUpload < 65)) return;
+    gfx->upload(*job);
     ui.progress = {done, job->roots, job->zero, job->failed};
     lastUpload = now;
     if (complete) KillTimer(hwnd, 1);
@@ -131,7 +129,10 @@ void App::notify(std::wstring text) {
     invalidate();
 }
 void App::save() {
-    if (ui.exporting) return;
+    if (ui.exporting) {
+        exporter.request_stop();
+        return;
+    }
     wchar_t file[4096] = L"Root Atlas.png";
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
@@ -146,13 +147,15 @@ void App::save() {
     ui.exporting = true;
     exporter = std::jthread([owner = hwnd, source = data, v = ui.view, look = ui.look, scale = ui.dpi,
                              filename = std::wstring(file)](std::stop_token stop) {
+        ExportResult result;
         try {
             ComScope com;
-            exportPng(stop, source, v, look, scale, filename);
-            if (!stop.stop_requested()) PostMessage(owner, Saved, TRUE, 0);
+            result = exportPng(stop, source, v, look, scale, filename) ? ExportResult::Success
+                                                                       : ExportResult::Cancelled;
         } catch (...) {
-            PostMessage(owner, Saved, FALSE, 0);
+            result = ExportResult::Failed;
         }
+        PostMessage(owner, Saved, static_cast<WPARAM>(result), 0);
     });
     invalidate();
 }
@@ -450,7 +453,7 @@ LRESULT App::message(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_KEYDOWN:
         if (wp == 'R' || wp == VK_HOME) click({Id::Home});
-        if (wp == 'S' && GetKeyState(VK_CONTROL) < 0) save();
+        if (wp == 'S' && GetKeyState(VK_CONTROL) < 0 && !ui.exporting) save();
         if (wp == VK_ESCAPE) {
             ui.menu = false;
             invalidate();
@@ -465,7 +468,17 @@ LRESULT App::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case Saved:
         ui.exporting = false;
-        notify(wp ? L"PNG 图片已保存" : L"导出失败，请检查路径与可用空间");
+        switch (static_cast<ExportResult>(wp)) {
+        case ExportResult::Success:
+            notify(L"PNG 图片已保存");
+            break;
+        case ExportResult::Cancelled:
+            notify(L"已取消导出");
+            break;
+        case ExportResult::Failed:
+            notify(L"导出失败，请检查路径与可用空间");
+            break;
+        }
         return 0;
     case WM_DESTROY:
         finishEdit(false);
@@ -506,16 +519,35 @@ int renderTest(App& app, const std::filesystem::path& directory) {
         ui.progress = {job->done, job->roots, job->zero, job->failed};
         Graphics gfx;
         log << (gfx.hardware ? "Direct3D 11 hardware\n" : "WARP\n");
-        std::vector<uint32_t> frame;
-        job->snapshot(frame);
-        gfx.upload(ui.view, frame);
+        gfx.upload(*job);
         ui.mouse = {714, 344};
         ui.render(gfx);
         gfx.savePng((directory / L"interface.png").wstring());
+        app.click({Id::Littlewood});
+        app.click({Id::Home});
+        if (app.job != job) throw std::runtime_error("Unchanged parameters restarted the job");
         auto count = data->batchesSolved.load();
-        exportPng({}, data, ui.view, ui.look, ui.dpi, (directory / L"export.png").wstring());
-        if (std::filesystem::file_size(directory / L"export.png") < 500000)
-            throw std::runtime_error("Export lacks density detail");
+        const auto destination = (directory / L"export.png").wstring();
+        if (!exportPng({}, data, ui.view, ui.look, ui.dpi, destination))
+            throw std::runtime_error("Unexpected export cancellation");
+        const auto savedSize = std::filesystem::file_size(destination);
+        if (savedSize < 500000) throw std::runtime_error("Export lacks density detail");
+        std::stop_source cancelled;
+        cancelled.request_stop();
+        if (gfx.savePng(destination, cancelled.get_token()))
+            throw std::runtime_error("Ignored cancellation");
+        HANDLE locked = CreateFileW(destination.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (locked == INVALID_HANDLE_VALUE) throw std::runtime_error("Could not lock test file");
+        bool rejected = false;
+        try {
+            gfx.savePng(destination);
+        } catch (const std::system_error&) {
+            rejected = true;
+        }
+        CloseHandle(locked);
+        if (!rejected || savedSize != std::filesystem::file_size(destination))
+            throw std::runtime_error("Failed export damaged the previous file");
         if (ui.hit({700, 300}).id != Id::Plot || ui.hit({1380, 272}).id != Id::A)
             throw std::runtime_error("Hit test error");
         app.change(Id::Gamma, 1.5);
@@ -550,8 +582,7 @@ int renderTest(App& app, const std::filesystem::path& directory) {
         ui.render(*app.gfx);
         if (ui.progress.done != 1024 || ui.progress.roots != 10240 || ui.progress.failed || !job->cancelled)
             throw std::runtime_error("Parameter restart failed");
-        app.job->snapshot(frame);
-        gfx.upload(ui.view, frame);
+        gfx.upload(*app.job);
         ui.render(gfx);
         gfx.savePng((directory / L"newman.png").wstring());
         log << "Swap chain, resize, parameter restart, color-only update and export checks passed.\n";

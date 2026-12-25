@@ -15,9 +15,29 @@ Complex divide(Complex a, Complex b) {
     return {(a.re * t + a.im) / d, (a.im * t - a.re) / d};
 }
 
+void seedRing(Complex* z, int i, int m, double radius, int edge, int attempt) {
+    double offset = 0.293 + edge * 0.387 + attempt * 0.721;
+    for (int k = i; k < i + m; ++k) {
+        double angle = 2 * std::numbers::pi * (k - i + offset) / m;
+        double r = radius * (1.03 + 0.006 * ((k * 7 + attempt) % 11));
+        z[k] = {r * std::cos(angle), r * std::sin(angle)};
+    }
+}
+
 // Each edge of the upper hull of (k, log |c_k|) supplies an annulus and
 // its population. A non-axial phase and unequal radial offsets break symmetry.
 void seeds(const double* c, int n, Complex* z, int attempt) {
+    // For Littlewood and Newman, both endpoints attain the maximum after
+    // normalization. No intermediate point lies above their horizontal chord.
+    if (attempt == 0 && std::abs(c[0]) == 1 && std::abs(c[n]) == 1) {
+        static const auto rings = [] {
+            std::array<std::array<Complex, MaxDegree>, MaxDegree + 1> table{};
+            for (int m = 2; m <= MaxDegree; ++m) seedRing(table[m].data(), 0, m, 1, 0, 0);
+            return table;
+        }();
+        std::copy_n(rings[n].data(), n, z);
+        return;
+    }
     int hull[MaxDegree + 1], top = -1;
     double height[MaxDegree + 1];
     for (int k = 0; k <= n; ++k) {
@@ -33,12 +53,7 @@ void seeds(const double* c, int n, Complex* z, int attempt) {
     for (int edge = 0; edge < top; ++edge) {
         int i = hull[edge], j = hull[edge + 1], m = j - i;
         double radius = std::exp((height[i] - height[j]) / m);
-        double offset = 0.293 + edge * 0.387 + attempt * 0.721;
-        for (int k = i; k < j; ++k) {
-            double angle = 2 * std::numbers::pi * (k - i + offset) / m;
-            double r = radius * (1.03 + 0.006 * ((k * 7 + attempt) % 11));
-            z[k] = {r * std::cos(angle), r * std::sin(angle)};
-        }
+        seedRing(z, i, m, radius, edge, attempt);
     }
 }
 

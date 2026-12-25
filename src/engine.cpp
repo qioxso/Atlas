@@ -6,6 +6,15 @@ namespace atlas {
 namespace {
 constexpr unsigned BatchSize = 128;
 constexpr size_t MaxCachedRoots = 12'000'000;
+
+unsigned multiplicity(const Parameters& p) {
+    // Equal coefficients give a single polynomial, even in forced sampling.
+    if (p.a == p.b) return p.total();
+    // In exact mode the masks below 2^n and their bitwise complements
+    // describe P and -P. A fixed leading term or random subset breaks this pairing.
+    return !p.sampled() && !p.monic && p.a == -p.b ? 2u : 1u;
+}
+
 // Counter-based SplitMix64: scheduling and camera changes cannot affect samples.
 uint64_t randomBits(uint64_t seed, unsigned index) {
     uint64_t x = seed + 0x9e3779b97f4a7c15ull * (index + 1ull);
@@ -37,16 +46,16 @@ void View::zoomAt(double px, double py, double factor) {
     y += shift.im;
 }
 
-Dataset::Dataset(Parameters p) : params(p) {
-    if (size_t(p.total()) * p.degree <= MaxCachedRoots)
-        cache.resize((p.total() + BatchSize - 1) / BatchSize);
+Dataset::Dataset(Parameters p) : params(p), weight(multiplicity(p)) {
+    if (size_t(representatives()) * p.degree <= MaxCachedRoots)
+        cache.resize((representatives() + BatchSize - 1) / BatchSize);
 }
 std::shared_ptr<const Batch> Dataset::batch(unsigned index, const std::atomic_bool& cancel) {
     if (!cache.empty()) {
         std::lock_guard guard(cacheLock);
         if (cache[index]) return cache[index];
     }
-    unsigned begin = index * BatchSize, end = std::min(begin + BatchSize, params.total());
+    unsigned begin = index * BatchSize, end = std::min(begin + BatchSize, representatives());
     auto batch = std::make_shared<Batch>();
     batch->points.reserve((end - begin) * params.degree);
     for (unsigned i = begin; i < end; ++i) {
@@ -66,7 +75,7 @@ std::shared_ptr<const Batch> Dataset::batch(unsigned index, const std::atomic_bo
 
 void Job::process() {
     std::call_once(init, [&] { histogram.resize(size_t(view.width) * view.height); });
-    const unsigned total = data->params.total();
+    const unsigned total = data->representatives(), weight = data->weight;
     const double s = view.scale();
     while (!cancelled.load(std::memory_order_relaxed)) {
         unsigned index = next.fetch_add(1, std::memory_order_relaxed);
@@ -78,23 +87,28 @@ void Job::process() {
             double py = (view.y - z.im) * s + view.height * 0.5;
             if (px >= 0 && py >= 0 && px < view.width && py < view.height) {
                 auto& bin = histogram[size_t(py) * view.width + size_t(px)];
-                std::atomic_ref(bin).fetch_add(1, std::memory_order_relaxed);
+                std::atomic_ref(bin).fetch_add(weight, std::memory_order_relaxed);
             }
         }
-        roots.fetch_add(static_cast<unsigned>(batch->points.size()), std::memory_order_relaxed);
-        zero.fetch_add(batch->zero, std::memory_order_relaxed);
-        failed.fetch_add(batch->failed, std::memory_order_relaxed);
-        done.fetch_add(std::min(BatchSize, total - index * BatchSize));
+        roots.fetch_add(static_cast<unsigned>(batch->points.size()) * weight, std::memory_order_relaxed);
+        zero.fetch_add(batch->zero * weight, std::memory_order_relaxed);
+        failed.fetch_add(batch->failed * weight, std::memory_order_relaxed);
+        done.fetch_add(std::min(BatchSize, total - index * BatchSize) * weight);
     }
 }
-void Job::snapshot(std::vector<uint32_t>& out) {
-    if (!done.load()) {
-        out.clear();
-        return;
+const std::vector<uint32_t>& Job::pixels(std::vector<uint32_t>& scratch) {
+    // The last done increment is sequenced after all writes from its worker;
+    // the acquire/release chain on done publishes the other workers' writes too.
+    const unsigned count = done.load();
+    if (count == data->params.total()) return histogram;
+    if (!count) {
+        scratch.clear();
+        return scratch;
     }
-    out.resize(histogram.size());
-    for (size_t i = 0; i < out.size(); ++i)
-        out[i] = std::atomic_ref(histogram[i]).load(std::memory_order_relaxed);
+    scratch.resize(histogram.size());
+    for (size_t i = 0; i < scratch.size(); ++i)
+        scratch[i] = std::atomic_ref(histogram[i]).load(std::memory_order_relaxed);
+    return scratch;
 }
 
 Engine::Engine(unsigned count) {
