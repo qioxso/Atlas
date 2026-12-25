@@ -1,0 +1,12 @@
+# CMake / Visual Studio build trees and local binaries
+/build*/
+/out/
+/output/
+/.vs/
+/CMakeUserPresets.json
+*.user
+*.suo
+*.pdb
+*.obj
+*.exe
+*.log
